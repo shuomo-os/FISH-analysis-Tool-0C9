@@ -17,6 +17,8 @@ import json
 import random
 from collections import Counter
 import queue
+import csv
+import math
 
 
 def _obfuscated_license_check():
@@ -77,6 +79,60 @@ if not verify_license():
 #作者：shuomo
 #可自行修改代码内容，但确保代码文件所在目录包括对应README.md文件
 ###########################################################################
+def read_analysis_input(path):
+    """Resolve the separator from the required header; never fall back on a parse error."""
+    separators = []
+    for separator in (",", "\t"):
+        with open(path, encoding="utf-8-sig", newline="") as source:
+            try:
+                header = next(csv.reader(source, delimiter=separator, strict=True), [])
+            except csv.Error:
+                continue
+        if "sequence" in header and len(header) == len(set(header)):
+            separators.append(separator)
+    if not separators:
+        raise ValueError("输入必须为 CSV 或 TSV，且包含唯一的 sequence 列名")
+    preferred = "\t" if os.path.splitext(path)[1].lower() == ".tsv" else ","
+    separator = preferred if preferred in separators else separators[0]
+    with open(path, encoding="utf-8-sig", newline="") as source:
+        rows = csv.reader(source, delimiter=separator, strict=True)
+        header = next(rows)
+        for row in rows:
+            if row and len(row) != len(header):
+                raise ValueError(f"第 {rows.line_num} 行的列数与表头不符")
+        source.seek(0)
+        frame = pd.read_csv(source, sep=separator)
+    if frame.empty:
+        raise ValueError("输入只有表头，没有数据行")
+    return frame
+
+
+def read_analysis_output(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xlsx":
+        return pd.read_excel(path)
+    return pd.read_csv(path, sep="\t" if ext == ".tsv" else ",")
+
+
+def summarize_analysis_output(frame, expected_rows):
+    required = {"id", "sequence", "valid_sequence", "tm", "gc_content"}
+    if not required.issubset(frame.columns) or len(frame) != expected_rows:
+        raise ValueError("结果的字段或行数与预期不符")
+    flags = frame["valid_sequence"].astype(str).str.strip().str.lower()
+    if not flags.isin(["true", "false"]).all():
+        raise ValueError("结果存在无效的 valid_sequence 状态")
+    valid = flags == "true"
+
+    def mean_display(column, unit):
+        values = pd.to_numeric(frame.loc[valid, column].dropna(), errors="raise")
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError(f"结果列 {column} 存在非有限数值")
+        return f"{values.mean():.2f}{unit}" if len(values) else "—"
+
+    return [str(expected_rows), str(int(valid.sum())),
+            mean_display("tm", "°C"), mean_display("gc_content", "%")]
+
+
 class DNAProbeAnalyzerUI:
     def __init__(self, root):
         self.root = root
@@ -113,6 +169,9 @@ class DNAProbeAnalyzerUI:
                         self.design_progress_var.set(args[0])
                     elif task == "update_status":
                         self.status_var.set(args[0])
+                    elif task == "notice":
+                        level, title, detail = args
+                        getattr(messagebox, level)(title, detail)
                     elif task == "update_results":
                         self.result_vars['total'].set(args[0])
                         self.result_vars['valid'].set(args[1])
@@ -1004,72 +1063,45 @@ class DNAProbeAnalyzerUI:
             self.log_message(f"输入文件: {config['input_file']}")
             self.log_message(f"Tm计算方法: {config['tm_method']}")
             
-            # 读取文件获取总行数
-            try:
-                # 尝试不同的分隔符
-                try:
-                    df = pd.read_csv(config['input_file'])
-                except:
-                    df = pd.read_csv(config['input_file'], sep='\t')
-                total_rows = len(df)
-            except Exception as e:
-                self.log_message(f"读取文件错误: {e}")
-                self.ui_update_queue.put(("enable_buttons", []))
-                return
-                
-            # 执行分析
+            frame = read_analysis_input(config['input_file'])
+            if os.path.normcase(os.path.realpath(config['input_file'])) == os.path.normcase(os.path.realpath(config['output_file'])):
+                raise ValueError("输入文件不能同时作为输出文件")
+
             success = self.analyzer.analyze_probes(
                 config=config,
                 pause_flag=self.pause_flag,
                 cancel_flag=self.cancel_flag,
                 progress_callback=self.update_progress,
                 log_callback=self.log_message,
-                total_rows=total_rows
+                total_rows=len(frame),
+                input_frame=frame,
             )
-            
             if self.cancel_flag.is_set():
                 self.update_status("分析已取消")
-                self.log_message("❌ 分析已取消")
-                messagebox.showinfo("信息", "分析已取消")
-            elif success:
-                self.update_status("分析完成")
-                self.log_message("✅ 分析顺利完成！")
-                
-                # 更新统计信息
-                try:
-                    results_df = pd.read_csv(config['output_file'])
-                    valid_seqs = results_df['valid_sequence'].sum() if 'valid_sequence' in results_df.columns else 0
-                    avg_tm = results_df['tm'].mean() if 'tm' in results_df.columns and not results_df['tm'].isnull().all() else 0
-                    avg_gc = results_df['gc_content'].mean() if 'gc_content' in results_df.columns and not results_df['gc_content'].isnull().all() else 0
-                    
-                    self.ui_update_queue.put(("update_results", [
-                        str(total_rows),
-                        str(valid_seqs),
-                        f"{avg_tm:.2f}°C",
-                        f"{avg_gc:.2f}%"
-                    ]))
-                    
-                    messagebox.showinfo("完成", f"分析完成！结果已保存到: {config['output_file']}")
-                    
-                    # 如果选择了运行BLAST，则执行BLAST分析
-                    if config['run_blast']:
-                        self.run_blast_analysis(config)
-                        
-                except Exception as e:
-                    self.log_message(f"读取结果文件错误: {e}")
-                    messagebox.showinfo("完成", f"分析完成！但统计信息生成失败: {e}")
-            else:
-                self.update_status("分析失败")
-                self.log_message("❌ 分析失败")
-                messagebox.showerror("错误", "分析过程中出现错误，请查看日志")
-                
+                self.ui_update_queue.put(("notice", ["showinfo", "信息", "分析已取消"]))
+                return
+            if not success:
+                raise ValueError("分析未生成结果，请查看日志")
+
+            stats = summarize_analysis_output(read_analysis_output(config['output_file']), len(frame))
+            self.ui_update_queue.put(("update_results", stats))
+            if config['run_blast'] and not self.run_blast_analysis(config):
+                self.update_status("基础结果已保存，外部步骤未完成")
+                self.ui_update_queue.put(("notice", ["showwarning", "部分完成",
+                    f"基础结果已保存到: {config['output_file']}；外部步骤未完成，详情请查看日志。"]))
+                return
+
+            self.update_status("分析完成")
+            self.ui_update_queue.put(("notice", ["showinfo", "完成",
+                f"分析完成，基础结果已保存到: {config['output_file']}"]))
         except Exception as e:
-            self.log_message(f"分析过程中出现未预期错误: {e}")
-            messagebox.showerror("错误", f"分析失败: {e}")
+            self.update_status("分析失败")
+            self.log_message(f"分析失败: {e}")
+            self.ui_update_queue.put(("notice", ["showerror", "错误", f"分析失败: {e}"]))
         finally:
             self.ui_update_queue.put(("enable_buttons", []))
             self.update_progress(0)
-            
+
     def run_blast_analysis(self, config):
         """运行BLAST分析"""
         try:
@@ -1079,18 +1111,14 @@ class DNAProbeAnalyzerUI:
             # 检查BLAST程序是否存在
             if not os.path.exists(config['blast_path']):
                 self.log_message(f"❌ BLAST程序不存在: {config['blast_path']}")
-                messagebox.showerror("错误", f"BLAST程序不存在: {config['blast_path']}")
-                return
-                
+                return False
             # 检查数据库是否存在
             db_name = os.path.basename(config['db_path'])
             db_dir = os.path.dirname(config['db_path'])
             db_files = [f for f in os.listdir(db_dir) if f.startswith(db_name)]
             if not db_files:
                 self.log_message(f"❌ BLAST数据库不存在: {config['db_path']}")
-                messagebox.showerror("错误", f"BLAST数据库不存在: {config['db_path']}")
-                return
-                
+                return False
             # 创建临时FASTA文件用于BLAST查询
             temp_fasta = tempfile.NamedTemporaryFile(mode='w', suffix='.fasta', delete=False)
             try:
@@ -1100,9 +1128,7 @@ class DNAProbeAnalyzerUI:
                 
                 if len(valid_seqs) == 0:
                     self.log_message("❌ 没有有效的序列可供BLAST分析")
-                    messagebox.showwarning("警告", "没有有效的序列可供BLAST分析")
-                    return
-                    
+                    return False
                 # 写入FASTA文件
                 for _, row in valid_seqs.iterrows():
                     seq_id = row['id']
@@ -1145,21 +1171,20 @@ class DNAProbeAnalyzerUI:
                     merged_file = config['output_file'].replace('.csv', '_with_blast.csv')
                     if self.merge_blast_results(config['output_file'], config['blast_output'], merged_file):
                         self.log_message(f"✅ 合并结果已保存到: {merged_file}")
-                        messagebox.showinfo("完成", f"BLAST分析完成！合并结果已保存到: {merged_file}")
-                    else:
-                        messagebox.showinfo("完成", f"BLAST分析完成！但合并结果失败，原始结果已保存到: {config['blast_output']}")
+                        return True
+                    self.log_message("合并失败，保留原始结果")
                 else:
                     self.log_message(f"❌ BLAST分析失败，错误信息: {stderr}")
-                    messagebox.showerror("错误", f"BLAST分析失败: {stderr}")
                     
             finally:
                 # 删除临时文件
+                temp_fasta.close()
                 os.unlink(temp_fasta.name)
                 
         except Exception as e:
             self.log_message(f"BLAST分析过程中出现错误: {e}")
-            messagebox.showerror("错误", f"BLAST分析失败: {e}")
-            
+        return False
+
     def merge_blast_results(self, tm_results_file, blast_results_file, output_file):
         """合并Tm分析结果和BLAST结果（提取前20个BLAST命中，但只保留前5个的详细信息，并统计命中总数）"""
         try:
@@ -1778,7 +1803,7 @@ class DNAProbeAnalyzer:
     # 主分析模块
     #######################################################################
     def analyze_probes(self, config, pause_flag=None, cancel_flag=None, progress_callback=None, 
-                      log_callback=None, total_rows=None):
+                      log_callback=None, total_rows=None, input_frame=None):
         """主分析函数"""
         input_file = config['input_file']
         if not os.path.exists(input_file):
@@ -1787,11 +1812,7 @@ class DNAProbeAnalyzer:
             return False
         
         try:
-            # 尝试不同的分隔符
-            try:
-                df = pd.read_csv(input_file)
-            except:
-                df = pd.read_csv(input_file, sep='\t')
+            df = input_frame if input_frame is not None else read_analysis_input(input_file)
                 
             if log_callback:
                 log_callback(f"成功读取文件，共 {len(df)} 条序列")
